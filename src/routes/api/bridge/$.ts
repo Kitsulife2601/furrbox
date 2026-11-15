@@ -143,7 +143,7 @@ async function handle(request: Request, action: string) {
       returning id, message_id`;
     // VRChat jobs in EINEM Statement (vorher 1 Select + 1 Update pro Job). `picked` liefert die
     // Werte VOR dem Update – der Bot bekommt das Login-Payload genau einmal, in der DB wird es gelöscht.
-    const vrchatJobs = await sql<{ id: string; kind: string; payload_json: string | null }>`
+    const vrchatJobs = await sql<{ id: string; kind: string; payload_json: string | null; created_at: unknown }>`
       with picked as (
         select id, kind, payload_json, created_at from vrchat_job
         where status = 'queued' and created_at > now() - interval '12 minutes'
@@ -154,7 +154,7 @@ async function handle(request: Request, action: string) {
         from picked where v.id = picked.id
         returning v.id
       )
-      select picked.id, picked.kind, picked.payload_json
+      select picked.id, picked.kind, picked.payload_json, picked.created_at
       from picked join dispatched on dispatched.id = picked.id
       order by picked.created_at`;
     // Big evidence files on the bot's PC: uploads in progress and files someone wants to see.
@@ -211,6 +211,7 @@ async function handle(request: Request, action: string) {
         jobId: j.id,
         kind: j.kind,
         payload: safeJsonParse<Record<string, unknown>>(j.payload_json, {}),
+        createdAt: iso(j.created_at),
       })),
       discordMessages: outbox.map((m) => ({
         id: m.id,

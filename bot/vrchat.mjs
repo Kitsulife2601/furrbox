@@ -103,6 +103,13 @@ async function call(path, { method = "GET", body, auth, twoFactor, basic } = {})
   } catch {
     json = null;
   }
+  if (auth && session.auth === auth) {
+    const renewed = readCookie(res, "auth");
+    if (renewed && renewed !== session.auth) {
+      session = { ...session, auth: renewed };
+      saveSession();
+    }
+  }
   if (!res.ok) {
     const msg = json?.error?.message?.replace(/^"|"$/g, "") || `VRChat antwortet mit Fehler ${res.status}.`;
     throw new VrcError(msg, res.status);
@@ -129,6 +136,14 @@ async function authed(path, opts = {}) {
   try {
     return await call(path, { ...opts, auth: session.auth, twoFactor: session.twoFactor });
   } catch (err) {
+    if (err instanceof VrcError && err.status === 401 && path !== "/auth/user") {
+      // VRChat also says 401 when the account may not see one thing (e.g. the group log).
+      // Only a failing "who am I" means the login itself is gone.
+      const stillValid = await call("/auth/user", { auth: session.auth, twoFactor: session.twoFactor })
+        .then(({ json }) => Boolean(json?.id))
+        .catch(() => false);
+      if (stillValid) throw err;
+    }
     if (err instanceof VrcError && err.status === 401) {
       session = { groupId: session.groupId };
       saveSession();
@@ -176,7 +191,9 @@ async function verify(auth, method, rawCode) {
       throw new VrcError(
         method === "emailOtp"
           ? "Der Code ist falsch oder abgelaufen. Nimm den Code aus der neuesten E-Mail von VRChat."
-          : "Der Code ist falsch oder abgelaufen. Nimm den aktuellen Code aus deiner Authenticator-App.",
+          : jobAge !== null && jobAge > 20
+            ? `Der Code kam erst nach ${jobAge} Sekunden beim Bot an und war da schon abgelaufen. Nimm einen ganz frischen Code (direkt nachdem er in der App gewechselt hat) und schick ihn sofort ab.`
+            : "Der Code ist falsch oder abgelaufen. Nimm den aktuellen Code aus deiner Authenticator-App.",
         400,
       );
     }
@@ -348,6 +365,7 @@ const JOBS = {
       }
     }
     pending = { auth, methods };
+    log(`VRChat: Passwort ok, warte auf den Code (${methods.join(", ")}).`);
     return { needs: methods.includes("emailOtp") ? "emailOtp" : "totp" };
   },
   async verify({ code }) {
@@ -409,12 +427,16 @@ const JOBS = {
 };
 
 /** Executes VRChat jobs handed out by /api/bridge/queue and reports each result. */
+/** Seconds between typing a code in FurrBox and the bot getting it (null = unknown). */
+let jobAge = null;
+
 export async function handleVrchatJobs(jobs) {
   for (const job of jobs ?? []) {
     const handler = JOBS[job.kind];
     let report;
     try {
       if (!handler) throw new Error(`Unbekannter Auftrag: ${job.kind}`);
+      jobAge = job.createdAt ? Math.max(0, Math.round((Date.now() - Date.parse(job.createdAt)) / 1000)) : null;
       report = { jobId: job.jobId, ok: true, result: await handler(job.payload ?? {}) };
     } catch (err) {
       report = { jobId: job.jobId, ok: false, error: err instanceof Error ? err.message : String(err) };

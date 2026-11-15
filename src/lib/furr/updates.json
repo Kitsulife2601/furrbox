@@ -1,5 +1,15 @@
 [
   {
+    "date": "2026-11-15",
+    "title": "Bot bleibt länger mit VRChat verbunden",
+    "items": [
+      "Behoben: Der Bot hat seine VRChat-Anmeldung weggeworfen, sobald VRChat ihm einmal etwas verweigert hat (zum Beispiel das Gruppen-Protokoll). Jetzt prüft er erst, ob die Anmeldung wirklich abgelaufen ist.",
+      "Erneuert VRChat die Anmeldung von sich aus, merkt sich der Bot die neue – sie läuft dadurch nicht mehr so schnell ab.",
+      "Kommt ein Authenticator-Code zu spät beim Bot an, steht das jetzt genau so in der Meldung (mit Sekunden).",
+      "Dafür den Bot einmal neu starten."
+    ]
+  },
+  {
     "date": "2026-10-13",
     "title": "Anwesenheit über VRChat: zuverlässiger und nachvollziehbar",
     "items": [
