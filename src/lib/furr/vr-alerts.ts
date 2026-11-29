@@ -12,7 +12,7 @@ export type VrAlert = {
   at: number;
   /** Anzeige-Dauer (ms), typisch 3–5 s. */
   ttlMs: number;
-  kind: "vote-result" | "watchlist-join" | "whitelist-fail" | "report" | "hint" | "clip" | "generic";
+  kind: "vote-result" | "watchlist-join" | "whitelist-fail" | "report" | "hint" | "clip" | "tempban-kick" | "generic";
 };
 
 /** Short buzz on the arm (desktop app with SteamVR only; does nothing elsewhere or when switched off). */

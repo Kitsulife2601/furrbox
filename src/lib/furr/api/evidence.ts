@@ -16,7 +16,7 @@ import {
   writeTextFile,
 } from "../core";
 import { BOT_JOB_STALE_MS, BOT_JOB_STALE_MSG } from "../http";
-import { appendAuditLater } from "../audit";
+import { appendAudit, appendAuditLater } from "../audit";
 import { publishAlertLater } from "../alerts";
 import { upsertSanctionFromBot } from "./sanctions";
 import { DISCORD_LOGS, EVIDENCE_ROOT, MAX_UPLOAD_BYTES, formatSize, sanitizeName, sanitizeSegment } from "../paths";
@@ -332,6 +332,206 @@ export const editEvidenceCase = createServerFn({ method: "POST" })
       });
     }
     return { ok: true as const };
+  });
+
+type AttachEvidenceInput = {
+  path: string;
+  /** `originalName` = Name wie vom Client geschickt (vor sanitizeName/Kollisionsauflösung). */
+  files: { name: string; originalName: string; mimeType: string; base64: string }[];
+  bigFiles: { name: string; originalName: string; mimeType: string; size: number }[];
+  note: string;
+  meta: Record<string, unknown>;
+};
+
+/**
+ * Eine gespeicherte Datei aus attachEvidenceFiles. `originalName` ist exakt der vom Client
+ * geschickte Name, `storedName` der tatsächliche Name in der Fallakte (z. B. „x (2).webm“
+ * bei Namenskollision). `name` bleibt aus Kompatibilitätsgründen (= storedName).
+ */
+export type AttachedEvidenceFile = {
+  fileId: string;
+  name: string;
+  originalName: string;
+  storedName: string;
+  mimeType: string;
+  size: number;
+  /** true = großer Upload auf den Bot-PC (Chunks via uploadBotChunk/finishBotUpload nötig). */
+  onBot: boolean;
+};
+
+export type AttachEvidenceResult = {
+  caseId: string;
+  casePath: string;
+  /** Große Dateien (onBot=true), Reihenfolge = Input `bigFiles`. `fileId` → uploadBotChunk. */
+  uploads: AttachedEvidenceFile[];
+  /** Kleine, direkt gespeicherte Dateien (onBot=false), Reihenfolge = Input `files`. */
+  inline: AttachedEvidenceFile[];
+  /** ID des furr_audit-Eintrags (case.attach) – immer gesetzt. */
+  auditId: string;
+};
+
+/** „name.ext“ → „name (2).ext“ … bis frei (case-insensitiv). Fügt den Namen zu `taken` hinzu. */
+function uniqueEvidenceName(name: string, taken: Set<string>) {
+  let out = name;
+  for (let n = 2; taken.has(out.toLowerCase()); n += 1) out = name.replace(/(\.[^.]+)?$/, ` (${n})$1`);
+  taken.add(out.toLowerCase());
+  return out;
+}
+
+const MAX_ATTACH_FILE_BYTES = 1024 * 1024;
+
+/**
+ * Attaches more evidence (e.g. FurrBox Clips) to an existing case. Small files are stored
+ * directly, big files get furr_file rows for uploadBotChunk / finishBotUpload (as in saveEvidenceCase).
+ */
+export const attachEvidenceFiles = createServerFn({ method: "POST" })
+  .validator(
+    (input: {
+      path: string;
+      files?: { name: string; mimeType: string; base64: string }[];
+      bigFiles?: { name: string; mimeType: string; size: number }[];
+      note?: string;
+      meta?: Record<string, unknown>;
+    }): AttachEvidenceInput => {
+      const files = Array.isArray(input.files) ? input.files.slice(0, 32) : [];
+      const bigFiles = Array.isArray(input.bigFiles) ? input.bigFiles.slice(0, 32) : [];
+      for (const f of files) {
+        if (Math.floor((String(f.base64 ?? "").length * 3) / 4) > MAX_ATTACH_FILE_BYTES) {
+          throw new Error("Eine Beweisdatei ist zu groß (max. 1 MB pro Datei).");
+        }
+      }
+      const total = files.reduce((sum, f) => sum + Math.floor((String(f.base64 ?? "").length * 3) / 4), 0);
+      if (total > MAX_UPLOAD_BYTES) throw new Error("Beweisdateien sind zusammen zu groß (max. 3 MB).");
+      return {
+        path: String(input.path ?? "").trim(),
+        files: files.map((f) => ({
+          name: sanitizeName(String(f.name ?? "")) || "Beweis",
+          originalName: String(f.name ?? "").slice(0, 255),
+          mimeType: String(f.mimeType || "application/octet-stream").slice(0, 120),
+          base64: String(f.base64 ?? ""),
+        })),
+        bigFiles: bigFiles.map((f) => ({
+          name: sanitizeName(String(f.name ?? "")) || "Beweis",
+          originalName: String(f.name ?? "").slice(0, 255),
+          mimeType: String(f.mimeType || "application/octet-stream").slice(0, 120),
+          size: Math.max(0, Math.trunc(Number(f.size) || 0)),
+        })),
+        note: String(input.note ?? "").trim().slice(0, 10_000),
+        meta: input.meta && typeof input.meta === "object" && !Array.isArray(input.meta) ? input.meta : {},
+      };
+    },
+  )
+  .middleware([accessMiddleware])
+  .handler(async ({ context, data }): Promise<AttachEvidenceResult> => {
+    const me = await requirePermission(context.userId, "canUseEvidence");
+    const { name: caseId } = await caseFolder(data.path);
+    const casePath = data.path;
+    const sql = await getSql();
+    const statusRows = await sql<{ status: string | null; target_id: string | null; target_name: string | null }>`
+      select status, target_id, target_name from evidence_case_meta where case_path = ${casePath}`;
+    if (statusRows[0]?.status === "done") throw new Error("Der Fall ist erledigt – keine weiteren Beweise möglich.");
+    if (!data.files.length && !data.bigFiles.length && !data.note) {
+      throw new Error("Mindestens eine Beweisdatei oder eine Notiz ist nötig.");
+    }
+    if (data.bigFiles.length && !(await bridgeStatus()).connected) {
+      throw new Error("Große Dateien werden auf dem PC des Discord-Bots gespeichert – der Bot ist gerade offline.");
+    }
+
+    const fileSizes = data.files.map((f) => Math.floor((f.base64.length * 3) / 4));
+    // Namenskollisionen für ALLE Dateien auflösen: writeFile() überschreibt bei gleichem Namen
+    // (upsert) – in einer Fallakte darf ein bestehender Beweis nie stillschweigend ersetzt werden.
+    await ensureFolderPath("public", null, casePath, context.userId);
+    const existing = await sql<{ name: string }>`
+      select name from furr_file where scope = 'public' and owner_id is null and folder = ${casePath}`;
+    const taken = new Set(existing.map((r) => r.name.toLowerCase()));
+
+    const inline: AttachedEvidenceFile[] = [];
+    for (const [i, f] of data.files.entries()) {
+      const storedName = uniqueEvidenceName(f.name, taken);
+      const saved = await writeFile({
+        scope: "public",
+        ownerId: null,
+        folder: casePath,
+        name: storedName,
+        mimeType: f.mimeType,
+        base64: f.base64,
+        size: fileSizes[i],
+        createdBy: context.userId,
+      });
+      const finalName = saved?.name ?? storedName;
+      inline.push({
+        fileId: String(saved?.id ?? ""),
+        name: finalName,
+        originalName: f.originalName,
+        storedName: finalName,
+        mimeType: f.mimeType,
+        size: fileSizes[i],
+        onBot: false,
+      });
+    }
+
+    const uploads: AttachedEvidenceFile[] = [];
+    for (const f of data.bigFiles) {
+      const storedName = uniqueEvidenceName(f.name, taken);
+      const fileId = newId();
+      await sql`
+        insert into furr_file (id, scope, owner_id, created_by, folder, name, is_folder, mime_type, size, content_b64, on_bot, bot_state)
+        values (${fileId}, 'public', null, ${context.userId}, ${casePath}, ${storedName}, false, ${f.mimeType}, ${f.size}, null, true, 'uploading')`;
+      uploads.push({
+        fileId,
+        name: storedName,
+        originalName: f.originalName,
+        storedName,
+        mimeType: f.mimeType,
+        size: f.size,
+        onBot: true,
+      });
+    }
+    const savedNames = inline.map((f) => f.storedName);
+
+    const sha256 = typeof data.meta.sha256 === "string" ? data.meta.sha256.slice(0, 128) : "";
+    const metaStr = (k: string) => (typeof data.meta[k] === "string" ? String(data.meta[k]).slice(0, 200) : "");
+    const allNames = [...savedNames, ...uploads.map((u) => u.name)];
+    const stamp = new Date().toLocaleString("de-DE", { timeZone: "Europe/Berlin" });
+    const block = [
+      "",
+      `--- Beweise ergänzt am ${stamp} von ${me.displayName} ---`,
+      ...data.files.map((f, i) => `+ ${savedNames[i]} (${f.mimeType || "Datei"}, ${formatSize(fileSizes[i])})`),
+      ...data.bigFiles.map((f, i) => `+ ${uploads[i].name} (${f.mimeType || "Datei"}, ${formatSize(f.size)}, auf Bot-PC)`),
+      ...(sha256 ? [`SHA-256: ${sha256}`] : []),
+      ...(metaStr("clipId") ? [`Clip-ID: ${metaStr("clipId")}`] : []),
+      ...(metaStr("trigger") ? [`Auslöser: ${metaStr("trigger")}`] : []),
+      ...(metaStr("world") ? [`Welt: ${metaStr("world")}`] : []),
+      ...(metaStr("location") ? [`Ort: ${metaStr("location")}`] : []),
+      ...(data.note ? ["Notiz:", data.note] : []),
+      "",
+    ].join("\r\n");
+    await appendTextFile("public", `${casePath}/Moderationsprotokoll.txt`, block, context.userId);
+
+    const auditMeta: Record<string, string | number | boolean | null> = {};
+    for (const [k, v] of Object.entries(data.meta).slice(0, 30)) {
+      if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        auditMeta[k.slice(0, 60)] = typeof v === "string" ? v.slice(0, 500) : v;
+      } else {
+        try {
+          auditMeta[k.slice(0, 60)] = JSON.stringify(v).slice(0, 1000);
+        } catch {
+          /* not serialisable: skip */
+        }
+      }
+    }
+    const auditId = await appendAudit({
+      source: "furrbox",
+      action: "case.attach",
+      actorId: context.userId,
+      actorName: me.displayName,
+      targetId: statusRows[0]?.target_id ?? undefined,
+      targetName: statusRows[0]?.target_name ?? undefined,
+      caseId,
+      detail: `${me.displayName}: ${allNames.join(", ") || "Notiz"}${sha256 ? ` (SHA-256 ${sha256})` : ""}`.slice(0, 2000),
+      meta: Object.keys(auditMeta).length ? auditMeta : null,
+    });
+    return { caseId, casePath, uploads, inline, auditId: String(auditId) };
   });
 
 const CASE_STATUSES: CaseStatus[] = ["open", "working", "waiting", "done"];

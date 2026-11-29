@@ -7,12 +7,13 @@ import {
   ensureFolderPath,
   getSql,
   ownerFor,
+  requirePermission,
   textToBase64,
   toFileDto,
   writeFile,
   type FileRow,
 } from "../core";
-import { MAX_UPLOAD_BYTES, joinPath, normalizePath, sanitizeName } from "../paths";
+import { EVIDENCE_ROOT, MAX_UPLOAD_BYTES, joinPath, normalizePath, sanitizeName } from "../paths";
 import type { FurrFile, Scope } from "../types";
 
 function asScope(value: unknown): Scope {
@@ -104,9 +105,13 @@ export const uploadFile = createServerFn({ method: "POST" })
     };
   })
   .middleware([accessMiddleware])
-  .handler(async ({ context, data }) =>
-    writeFile({ ...data, ownerId: ownerFor(data.scope, context.userId), createdBy: context.userId }),
-  );
+  .handler(async ({ context, data }) => {
+    // Evidence folders: same check as elsewhere (path under EVIDENCE_ROOT).
+    if (data.scope === "public" && (data.folder === EVIDENCE_ROOT || data.folder.startsWith(`${EVIDENCE_ROOT}/`))) {
+      await requirePermission(context.userId, "canUseEvidence");
+    }
+    return writeFile({ ...data, ownerId: ownerFor(data.scope, context.userId), createdBy: context.userId });
+  });
 
 export const saveTextFile = createServerFn({ method: "POST" })
   .validator((input: { scope: Scope; folder: string; name: string; content: string }) => {

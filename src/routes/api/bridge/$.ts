@@ -14,6 +14,19 @@
 //   POST /api/bridge/file-down-done     -> { fileId, ok, totalChunks?, error? }
 //   GET  /api/bridge/sanctions-active   -> active mod_sanction[] (Bot-Reconcile)
 //   GET  /api/bridge/queue              also returns alerts[] + chatboxHints[]
+//   POST /api/bridge/standing           -> { targetId } -> { ok, standing } (Bot /standing)
+//   POST /api/bridge/sanction-entries   -> { targetId?, type?, active?, limit? } -> { ok, entries }
+//   POST /api/bridge/sanction-entry     -> { moderatorId, moderatorName?, targetId, type, reason, ... } -> { ok, id, auditId, standing }
+//   POST /api/bridge/sanction-lift      -> { moderatorId, ids: string[], reason? } -> { ok, lifted, notFound }
+//   POST /api/bridge/sanction-appeal    -> { moderatorId, id, status: open|accepted|rejected, text? }
+//   Temp-Banns (0026, API_TEMPBAN.md). Mod-Aktionen brauchen moderatorId (Discord) mit canModerateVrchat:
+//   POST /api/bridge/tempban-create     -> { moderatorId, moderatorName?, targetUserId, targetName?, reason, preset?|durationMinutes?, caseId? }
+//                                          -> { ok, tempban, banJobId, auditId, kickHint }
+//   POST /api/bridge/tempban-lift       -> { moderatorId, id? | targetUserId?, reason? } -> { ok, tempban, unbanJobId, alreadyRunning }
+//   POST /api/bridge/tempban-list       -> { moderatorId (Team), scope?: open|all, targetUserId?, limit? } -> { ok, tempbans }
+//   GET  /api/bridge/tempban-kick-hints -> { ok, hints: KickHint[] }   („evtl. noch in der Instanz → ingame kicken“)
+//   POST /api/bridge/tempban-kick-ack   -> { moderatorId (canModerateVrchat), id } -> { ok, already }
+//   GET  /api/bridge/queue              also runs the Temp-Bann tick and returns tempbanNextDueAt (ISO|null)
 import { createFileRoute } from "@tanstack/react-router";
 import { appendTextFile, discordName, getSetting, getSql, iso, newId, notify, setSetting } from "@/lib/furr/core";
 import { bridgeError, bridgeJson, runSideEffect, safeJsonParse } from "@/lib/furr/http";
@@ -27,9 +40,21 @@ import { enrichQueuePayload, handleIdeenBridge, maybeEnqueueDutyEmptyAlert } fro
 import { takeBotAlerts } from "@/lib/furr/alerts";
 import { takeChatboxHintsForBridge } from "@/lib/furr/api/chatbox-hint";
 import { loadActiveSanctions } from "@/lib/furr/api/sanctions";
+import { createEntry, liftEntries, listEntries, loadStanding, parseCreateEntry, parseListFilter, setAppeal } from "@/lib/furr/api/standing-api";
 import { alertIfNoOneOnDuty } from "@/lib/furr/api/duty";
 import { appendAuditLater } from "@/lib/furr/audit";
 import { fireStartingSoonReminders, replaceCalendarEvents } from "@/lib/furr/api/calendar";
+import {
+  ackKickHintFor,
+  bridgeTempbanActor,
+  createTempbanWithHint,
+  liftTempbanFor,
+  listKickHintsFor,
+  listTempbansFor,
+  parseCreateInput,
+  reconcileTempbansNow,
+  runTempbanTick,
+} from "@/lib/furr/api/tempban-api";
 
 const MAX_MEMBERS_PER_PUSH = 2_000;
 const MAX_PRESENCES_PER_PUSH = 2_000;
@@ -141,6 +166,14 @@ async function handle(request: Request, action: string) {
         where status = 'queued' and created_at > now() - interval '12 minutes'
         order by created_at limit 20)
       returning id, message_id`;
+    // Temp-Banns: abgleichen + fällige Unbans atomar claimen (landen als vrchat_job direkt unten in
+    // DIESER Antwort). Fehler hier dürfen den Queue-Poll nie blockieren.
+    let tempbanNextDueAt: string | null = null;
+    try {
+      tempbanNextDueAt = (await runTempbanTick()).nextDueAt;
+    } catch (err) {
+      console.warn("[furrbox] tempban tick", err instanceof Error ? err.message : err);
+    }
     // VRChat jobs in EINEM Statement (vorher 1 Select + 1 Update pro Job). `picked` liefert die
     // Werte VOR dem Update – der Bot bekommt das Login-Payload genau einmal, in der DB wird es gelöscht.
     const vrchatJobs = await sql<{ id: string; kind: string; payload_json: string | null; created_at: unknown }>`
@@ -231,6 +264,8 @@ async function handle(request: Request, action: string) {
       },
       // Additiv: Bot kann ignorieren bis er Alerts/Hints unterstützt.
       alerts,
+      // Nächster Temp-Bann-Ablauf: Bot verkürzt seinen Poll-Abstand darauf (auch im Idle-Modus).
+      tempbanNextDueAt,
       chatboxHints: chatboxHints.map((h) => ({
         hintId: h.hintId,
         text: h.text,
@@ -245,8 +280,23 @@ async function handle(request: Request, action: string) {
     return bridgeJson({ ok: true, sanctions });
   }
 
+  if (request.method === "GET" && action === "tempban-kick-hints") {
+    return bridgeJson({ ok: true, hints: await listKickHintsFor(false) });
+  }
+
   if (request.method !== "POST") return bridgeError("Not found", 404);
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+
+  // Stufen-Moderation / Standing (0025). Bot muss den echten Mod mitschicken.
+  if (action.startsWith("standing") || action.startsWith("sanction-entr") || action === "sanction-lift" || action === "sanction-appeal") {
+    const res = await handleStandingBridge(action, body);
+    if (res) return res;
+  }
+
+  if (action.startsWith("tempban-")) {
+    const res = await handleTempbanBridge(action, body);
+    if (res) return res;
+  }
 
   // Ideen-Features (Duty, WL, Hint, Sanctions, Vote, Flags, Clip) – eigener Handler.
   {
@@ -460,20 +510,37 @@ async function handle(request: Request, action: string) {
     if (!UUID_RE.test(jobId)) return bridgeError("Ungültige jobId", 400);
     const ok = Boolean(body.ok);
     const error = ok ? null : String(body.error ?? "Unbekannter Fehler").slice(0, 500);
+    // Fehlschlag: HTTP-Status + Retry-After (neuer Bot) für Backoff/429 der Temp-Banns mitschreiben.
+    const httpStatus = Number.isFinite(Number(body.status)) && body.status != null ? Number(body.status) : null;
+    const retryAfterSec = Number.isFinite(Number(body.retryAfterSec)) && body.retryAfterSec != null ? Number(body.retryAfterSec) : null;
+    const resultValue = ok || body.result != null || (httpStatus == null && retryAfterSec == null)
+      ? (body.result ?? null)
+      : { httpStatus, retryAfterSec };
     const rows = await sql<{ kind: string; payload_json: string | null; requested_by: string }>`
-      update vrchat_job set status = ${ok ? "done" : "failed"}, result_json = ${JSON.stringify(body.result ?? null)},
+      update vrchat_job set status = ${ok ? "done" : "failed"}, result_json = ${JSON.stringify(resultValue)},
         error = ${error}, completed_at = now()
       where id = ${jobId}
       returning kind, payload_json, requested_by`;
     const job = rows[0];
     if (!job) return bridgeError("Unknown jobId", 404);
     if (job.kind === "moderate" && job.payload_json) {
-      const p = safeJsonParse<{ action: string; userId: string; userName?: string; reason: string } | null>(job.payload_json, null);
+      const p = safeJsonParse<{
+        action: string;
+        userId: string;
+        userName?: string;
+        reason: string;
+        tempbanId?: string;
+        moderatorName?: string | null;
+      } | null>(job.payload_json, null);
+      if (p?.tempbanId) {
+        // Temp-Bann: Status/Audit sofort nachziehen (sonst erst beim nächsten Queue-Poll).
+        await reconcileTempbansNow().catch((err) => console.warn("[furrbox] tempban reconcile", err instanceof Error ? err.message : err));
+      }
       if (p?.userId && p.reason) {
         const label: Record<string, string> = { kick: "Kick", ban: "Bann", unban: "Entbannung" };
         const mods = await sql<{ display_name: string; role: string }>`
           select display_name, role from furr_profile where user_id = ${job.requested_by}`;
-        const modName = mods[0]?.display_name ?? "Unbekannt";
+        const modName = mods[0]?.display_name ?? p.moderatorName ?? "Unbekannt";
         // DB-Eintrag synchron (ModLog / Audit-Dedup) – Datei + Notify mit Timeout.
         await sql`
           insert into vrchat_moderation (id, action, target_user_id, target_name, reason, moderator_user_id, status, error)
@@ -639,6 +706,85 @@ async function handle(request: Request, action: string) {
   }
 
   return bridgeError("Not found", 404);
+}
+
+async function handleStandingBridge(action: string, body: Record<string, unknown>): Promise<Response | null> {
+  const modId = String(body.moderatorId ?? "").trim();
+  const actor = { id: modId, name: body.moderatorName ? String(body.moderatorName).slice(0, 100) : null, source: "bot" as const };
+  const needMod = () => {
+    if (!/^\d{17,22}$/.test(modId)) throw new Error("moderatorId (Discord-ID des Mods) fehlt");
+  };
+  try {
+    if (action === "standing") {
+      const targetId = String(body.targetId ?? "").trim().slice(0, 80);
+      if (!targetId) return bridgeError("targetId fehlt", 400);
+      return bridgeJson({ ok: true, standing: await loadStanding(targetId) });
+    }
+    if (action === "sanction-entries") {
+      return bridgeJson({ ok: true, entries: await listEntries(parseListFilter(body)) });
+    }
+    if (action === "sanction-entry") {
+      needMod();
+      return bridgeJson(await createEntry(parseCreateEntry(body), actor));
+    }
+    if (action === "sanction-lift") {
+      needMod();
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : body.id ? [String(body.id)] : [];
+      return bridgeJson(await liftEntries(ids, body.reason ? String(body.reason).slice(0, 200) : null, actor));
+    }
+    if (action === "sanction-appeal") {
+      needMod();
+      const status = String(body.status ?? "");
+      if (status !== "open" && status !== "accepted" && status !== "rejected") return bridgeError("status ungültig", 400);
+      return bridgeJson(await setAppeal(String(body.id ?? ""), status, body.text ? String(body.text).slice(0, 1000) : null, actor));
+    }
+  } catch (e) {
+    return bridgeError(e instanceof Error ? e.message : "Fehler", 400);
+  }
+  return null;
+}
+
+async function handleTempbanBridge(action: string, body: Record<string, unknown>): Promise<Response | null> {
+  try {
+    if (action === "tempban-create") {
+      const actor = await bridgeTempbanActor(body);
+      const rows = await (await getSql())<{ group_id: string | null }>`select group_id from vrchat_connection where id = 1`;
+      const groupId = rows[0]?.group_id ?? "";
+      if (!groupId.startsWith("grp_")) return bridgeError("Es ist keine VRChat-Gruppe verbunden.", 409);
+      return bridgeJson(await createTempbanWithHint(parseCreateInput(body, groupId), actor));
+    }
+    if (action === "tempban-lift") {
+      const actor = await bridgeTempbanActor(body);
+      return bridgeJson(
+        await liftTempbanFor(
+          {
+            id: body.id ? String(body.id) : undefined,
+            targetUserId: body.targetUserId ? String(body.targetUserId) : undefined,
+            reason: body.reason ? String(body.reason) : null,
+          },
+          actor,
+        ),
+      );
+    }
+    if (action === "tempban-list") {
+      await bridgeTempbanActor(body, "canViewPresence");
+      return bridgeJson({ ok: true, tempbans: await listTempbansFor(body) });
+    }
+    if (action === "tempban-kick-hints") {
+      await bridgeTempbanActor(body, "canViewPresence");
+      return bridgeJson({ ok: true, hints: await listKickHintsFor(Boolean(body.includeAcknowledged)) });
+    }
+    if (action === "tempban-kick-ack") {
+      const actor = await bridgeTempbanActor(body);
+      const id = String(body.id ?? "").trim();
+      if (!id) return bridgeError("id fehlt", 400);
+      return bridgeJson(await ackKickHintFor(id, actor));
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : "Fehler";
+    return bridgeError(msg.slice(0, 300), /Berechtigung/.test(msg) ? 403 : 400);
+  }
+  return null;
 }
 
 async function safeHandle(request: Request, action: string) {

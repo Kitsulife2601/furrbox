@@ -1,5 +1,20 @@
 [
   {
+    "date": "2026-11-29",
+    "version": "2.0.31",
+    "title": "Stufen-Moderation, Temp-Bann, Meldepaket und Kick-Hinweis",
+    "items": [
+      "Neu: Stufen-Moderation mit Account-Standing – Verwarnungen und Einschränkungen werden zusammengezählt, der Stand eines Kontos ist für Team und Bot sichtbar.",
+      "Neu: Temp-Bann in der VRChat-Gruppe mit automatischer Aufhebung zum Ablauf und vollständigem Eintrag im Protokoll. Wenn VRChat zu viele Anfragen ablehnt, wartet FurrBox die vorgegebene Pause ab.",
+      "Neu in FurrBox VR: Am Handgelenk erscheint ein Hinweis, wenn jemand nach einem Temp-Bann noch in der Instanz ist. Der Knopf „Gekickt“ bestätigt nur – FurrBox kickt niemanden selbst. Nur im Dienst sichtbar.",
+      "Neu bei Clips: „Meldepaket erstellen“ baut ein ZIP für ein VRChat-Ticket (Video, Standbilder und Texte). Zuerst in der App melden, dann das Paket ans Ticket hängen.",
+      "Clips können direkt an eine bestehende Fallakte gehängt werden, nicht nur an eine neue.",
+      "Die Statuszeile in der VRChat-Chatbox hält kurz inne, wenn Javis die Chatbox nutzt, und schreibt danach wieder (höchstens 5 Minuten Pause).",
+      "Enthält außerdem die bereits veröffentlichten Verbesserungen seit 2.0.30, unter anderem: Der Bot bleibt länger bei VRChat angemeldet, Anwesenheit wird zuverlässiger erkannt, VRChat-IDs an Konten und der Watchlist-Alarm beim Beitritt.",
+      "Dafür den Bot einmal neu starten. Die Desktop-App kommt als Update 2.0.31."
+    ]
+  },
+  {
     "date": "2026-11-15",
     "title": "Bot bleibt länger mit VRChat verbunden",
     "items": [

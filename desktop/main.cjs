@@ -512,7 +512,28 @@ function windowQuiet() {
   }
 }
 
+// Another local program (Javis, the owner's voice assistant) writes into the same VRChat
+// chatbox on request. Without this, our permanent status replaced its text after at most
+// 5-15 s (seen 2026-10-08). Before sending, it drops a small file saying "leave the chatbox
+// alone until <ms>"; we simply skip our ticks until then. Capped at 5 minutes so a stale or
+// broken file can never silence the status for good.
+const CHATBOX_HOLD_FILE = path.join(require("node:os").tmpdir(), "vrchat-chatbox-hold.json");
+const CHATBOX_HOLD_MAX_MS = 5 * 60_000;
+function externalChatboxHold() {
+  try {
+    const until = Number(JSON.parse(fs.readFileSync(CHATBOX_HOLD_FILE, "utf8")).until);
+    return Number.isFinite(until) && until > Date.now() && until - Date.now() <= CHATBOX_HOLD_MAX_MS;
+  } catch {
+    return false;
+  }
+}
+
 function runChatStatusTick() {
+  if (chatStatus.enabled && externalChatboxHold()) {
+    // Check again soon, so the status is back right after the hold ends.
+    chatStatusDelayMs = STATUS_EVERY_MS;
+    return;
+  }
   if (!chatStatus.enabled || Date.now() < chatStatusPausedUntil) {
     chatStatusDelayMs = STATUS_IDLE_MS;
     return;
@@ -671,6 +692,21 @@ ipcMain.handle("furrbox:clips-attach-to-case", async (event, input) => {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 });
+
+ipcMain.handle("furrbox:clips-export-report", async (event, input) => {
+  if (!trusted(event)) return { ok: false, error: "Nicht erlaubt." };
+  try {
+    const clipId = String(input?.clipId || "");
+    if (!clipId) throw new Error("clipId fehlt.");
+    const value = await clips.exportReport(clipId, {
+      maxMb: input?.maxMb != null ? Number(input.maxMb) : undefined,
+    });
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+});
+
 ipcMain.handle("furrbox:clips-mark-in", async (event) => {
   if (!trusted(event)) return { ok: false, error: "Nicht erlaubt." };
   try {

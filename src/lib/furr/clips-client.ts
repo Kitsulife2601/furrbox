@@ -1,8 +1,8 @@
 ﻿// Desktop-only FurrBox clip bridge. Safe no-op when window.furrbox is absent (web/Vercel).
-import { saveEvidenceCase } from "@/lib/furr/api/evidence";
-import { uploadFile } from "@/lib/furr/api/files";
+import { attachEvidenceFiles, listEvidenceCases, saveEvidenceCase } from "@/lib/furr/api/evidence";
+import type { EvidenceCase } from "@/lib/furr/types";
 import { fileToBase64 } from "@/lib/furr/client";
-import { BOT_FILE_THRESHOLD, EVIDENCE_ROOT } from "@/lib/furr/paths";
+import { BOT_FILE_THRESHOLD } from "@/lib/furr/paths";
 import { checkClip, uploadToBot } from "@/lib/furr/botfile-client";
 
 export type ClipsConfig = {
@@ -17,6 +17,8 @@ export type ClipsConfig = {
   maxTotalMb: number;
   keepOnFailedVote: boolean;
   voteTimeoutSeconds: number;
+  /** Max video size inside Meldepaket (MB). Default 50. */
+  reportMaxMb: number;
 };
 
 export type ClipInfo = {
@@ -83,6 +85,27 @@ type ClipsApi = {
   delete: (id: string) => Promise<{ ok: boolean; error?: string }>;
   read: (id: string) => Promise<{ ok: true; value: { id: string; name: string; mimeType: string; size: number; base64: string; sha256?: string | null } } | { ok: false; error: string }>;
   openFolder: () => Promise<string | null>;
+  exportReport: (input: {
+    clipId: string;
+    maxMb?: number;
+  }) => Promise<
+    | {
+        ok: true;
+        value: {
+          zipPath: string;
+          zipName: string;
+          dir: string;
+          maxMb: number;
+          hints: string[];
+          ffmpeg: boolean;
+          hint: string;
+          exportName: string;
+          exportSize: number;
+          keyframes: string[];
+        };
+      }
+    | { ok: false; error: string }
+  >;
   onSaved: (callback: (info: ClipInfo) => void) => () => void;
 };
 
@@ -139,6 +162,26 @@ export async function clipsOpenFolder() {
   return (await api()?.openFolder()) ?? null;
 }
 
+export type MeldePaketResult = {
+  zipPath: string;
+  zipName: string;
+  dir: string;
+  maxMb: number;
+  hints: string[];
+  ffmpeg: boolean;
+  hint: string;
+  exportName: string;
+  exportSize: number;
+  keyframes: string[];
+};
+
+/** Builds a VRChat Meldepaket ZIP (video + keyframes + texts + sidecar). Desktop only, click-only. */
+export async function clipsExportReport(clipId: string, opts?: { maxMb?: number }) {
+  const bridge = api();
+  if (!bridge?.exportReport) return { ok: false as const, error: "Meldepaket nur in der Desktop-App." };
+  return bridge.exportReport({ clipId, maxMb: opts?.maxMb });
+}
+
 export async function clipsMarkIn() {
   const bridge = api();
   if (!bridge?.markIn) return { ok: false as const, error: "Nicht verfügbar." };
@@ -168,48 +211,67 @@ export async function loadClipFile(clipId: string) {
   return clipToFile(res.value);
 }
 
+/** Cases a clip can be attached to (not "done"), newest first. Empty on web / without permission. */
+export async function listAttachableCases(): Promise<EvidenceCase[]> {
+  const all = await listEvidenceCases();
+  return all.filter((c) => c.status !== "done");
+}
+
+function jsonToBase64(value: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value, null, 2));
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return { base64: btoa(bin), size: bytes.length };
+}
+
 /**
- * Attaches a local desktop clip to Evidence.
- * caseId === "new" → creates a VRChat evidence case via saveEvidenceCase.
- * Otherwise uploads into Dokumente/Moderation_Beweise/VRChat/<caseId>.
- * Then writes caseId (+ auditId if any) back into the clip sidecar (no auto-upload without this call).
+ * Attaches a local desktop clip to Evidence (only on explicit user click – never automatic).
+ * casePath === "new" → creates a VRChat case via saveEvidenceCase.
+ * Otherwise casePath is the full case path (from listEvidenceCases) and the clip goes in directly
+ * via attachEvidenceFiles: sidecar JSON (≤1 MB) inline, the .webm inline when ≤1 MB, else as
+ * bigFile with chunks to the bot PC. Finally caseId/casePath/auditId go into the clip sidecar.
  */
 export async function attachClipToCase(
   clipId: string,
-  caseId: string | "new",
+  casePath: string | "new",
   opts?: {
     targetDisplayName?: string | null;
     notes?: string;
     violationCategory?: string;
+    onProgress?: (sent: number, total: number) => void;
   },
 ) {
   const bridge = api();
-  if (!bridge?.attachToCase) throw new Error("Clips-Attach nur in der Desktop-App.");
+  if (!bridge?.attachToCase) throw new Error("Clips-Anhängen geht nur in der Desktop-App.");
 
-  const prep = await bridge.attachToCase({ clipId, caseId, phase: "prepare" });
+  const prep = await bridge.attachToCase({ clipId, caseId: casePath === "new" ? "new" : casePath, phase: "prepare" });
   if (!prep.ok) throw new Error(prep.error);
   const value = prep.value as {
     clip: { id: string; name: string; mimeType: string; size: number; base64: string; sha256?: string | null };
-    incident?: { vrchat?: { vote?: { target?: string } }; clip?: { sha256?: string } };
+    incident?: {
+      vrchat?: { vote?: { target?: string }; worldName?: string | null; location?: string | null };
+      clip?: { sha256?: string };
+      reason?: string | null;
+      source?: string | null;
+    } | null;
   };
   const file = clipToFile(value.clip);
   const problem = await checkClip(file);
   if (problem) throw new Error(problem);
 
   const sha = value.clip.sha256 || value.incident?.clip?.sha256 || null;
-  const target =
-    opts?.targetDisplayName ||
-    value.incident?.vrchat?.vote?.target ||
-    "Unbekannt";
+  const target = opts?.targetDisplayName || value.incident?.vrchat?.vote?.target || "Unbekannt";
   const notesBase = opts?.notes?.trim() || `Desktop-Beweisclip: ${file.name}`;
-  const notes = sha ? `${notesBase}\r\nSHA-256: ${sha}` : notesBase;
+  const mimeType = file.type || "video/webm";
+  const small = file.size <= BOT_FILE_THRESHOLD;
+  const progress = (sent: number) => opts?.onProgress?.(sent, file.size);
 
   let resolvedCaseId: string;
-  let casePath: string;
+  let resolvedPath: string;
   let auditId: string | null = null;
 
-  if (caseId === "new") {
-    const small = file.size <= BOT_FILE_THRESHOLD;
+  if (casePath === "new") {
+    const notes = sha ? `${notesBase}\r\nSHA-256: ${sha}` : notesBase;
     const res = await saveEvidenceCase({
       data: {
         platform: "VRChat",
@@ -221,59 +283,54 @@ export async function attachClipToCase(
         messageProof: null,
         violationCategory: opts?.violationCategory || "Other",
         notes,
-        files: small ? [{ name: file.name, mimeType: file.type || "video/webm", base64: await fileToBase64(file) }] : [],
-        bigFiles: small ? [] : [{ name: file.name, mimeType: file.type || "video/webm", size: file.size }],
+        files: small ? [{ name: file.name, mimeType, base64: await fileToBase64(file) }] : [],
+        bigFiles: small ? [] : [{ name: file.name, mimeType, size: file.size }],
       },
     });
     resolvedCaseId = res.caseId;
-    casePath = res.casePath;
-    if (res.uploads?.length) {
-      await uploadToBot(file, res.uploads[0].fileId, () => undefined);
-    }
+    resolvedPath = res.casePath;
+    if (res.uploads?.length) await uploadToBot(file, res.uploads[0].fileId, progress);
   } else {
-    resolvedCaseId = caseId;
-    casePath = `${EVIDENCE_ROOT}/VRChat/${caseId}`;
-    if (file.size <= BOT_FILE_THRESHOLD) {
-      await uploadFile({
-        data: {
-          scope: "public",
-          folder: casePath,
-          name: file.name,
-          mimeType: file.type || "video/webm",
-          base64: await fileToBase64(file),
-        },
-      });
-    } else {
-      // Large file into existing case: create a new case wrapper notes pointing at clip is safer;
-      // fall back to new case if bot upload to arbitrary folder is complex.
-      const res = await saveEvidenceCase({
-        data: {
-          platform: "VRChat",
-          targetPrimary: target,
-          targetDiscordId: "",
-          targetDisplayName: target,
-          targetSecondary: `Angehängt an Fall ${caseId}`,
-          messageId: "",
-          messageProof: null,
-          violationCategory: opts?.violationCategory || "Other",
-          notes: `${notes}\r\nBezug-Fall: ${caseId}`,
-          files: [],
-          bigFiles: [{ name: file.name, mimeType: file.type || "video/webm", size: file.size }],
-        },
-      });
-      resolvedCaseId = res.caseId;
-      casePath = res.casePath;
-      if (res.uploads?.length) await uploadToBot(file, res.uploads[0].fileId, () => undefined);
+    const files: { name: string; mimeType: string; base64: string }[] = [];
+    if (value.incident) {
+      const sidecar = jsonToBase64(value.incident);
+      if (sidecar.size <= BOT_FILE_THRESHOLD) {
+        files.push({ name: `${file.name.replace(/\.[^.]+$/, "")}.json`, mimeType: "application/json", base64: sidecar.base64 });
+      }
     }
+    if (small) files.push({ name: file.name, mimeType, base64: await fileToBase64(file) });
+    const res = await attachEvidenceFiles({
+      data: {
+        path: casePath,
+        files,
+        bigFiles: small ? [] : [{ name: file.name, mimeType, size: file.size }],
+        note: notesBase,
+        meta: {
+          clipId,
+          sha256: sha ?? "",
+          trigger: value.incident?.reason ?? "",
+          world: value.incident?.vrchat?.worldName ?? "",
+          location: value.incident?.vrchat?.location ?? "",
+          size: file.size,
+        },
+      },
+    });
+    resolvedCaseId = res.caseId;
+    resolvedPath = res.casePath;
+    auditId = res.auditId;
+    // Zuordnung über originalName (Server benennt bei Kollision um, z. B. „x (2).webm“ = storedName).
+    // Es gibt hier höchstens einen bigFile – Fallback auf [0] nur für ältere Server ohne originalName.
+    const big = res.uploads.find((u) => u.originalName === file.name) ?? (res.uploads.length === 1 ? res.uploads[0] : undefined);
+    if (big) await uploadToBot(file, big.fileId, progress);
   }
 
   const done = await bridge.attachToCase({
     clipId,
     caseId: resolvedCaseId,
     phase: "complete",
-    casePath,
+    casePath: resolvedPath,
     auditId,
   });
   if (!done.ok) throw new Error(done.error);
-  return { caseId: resolvedCaseId, casePath, sha256: sha };
+  return { caseId: resolvedCaseId, casePath: resolvedPath, auditId, sha256: sha };
 }

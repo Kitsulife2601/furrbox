@@ -15,6 +15,8 @@ export type AlertKind =
   | "anti_troll"
   | "chatbox.hint"
   | "sanction.change"
+  | "tempban.kick_hint"
+  | "tempban.unban_failed"
   | "changelog"
   | "system.event";
 

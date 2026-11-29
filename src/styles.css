@@ -470,6 +470,7 @@
 .furr-vr-ring-red { --furr-ring: 239 68 68; }
 .furr-vr-ring-blue { --furr-ring: 76 194 255; }
 .furr-vr-ring-green { --furr-ring: 52 211 153; }
+.furr-vr-ring-amber { --furr-ring: 251 191 36; }
 @keyframes furr-vr-ring {
   from { background-color: rgb(var(--furr-ring) / 0.38); box-shadow: inset 0 0 0 3px rgb(var(--furr-ring) / 0.9); }
   to { background-color: rgb(var(--furr-ring) / 0); box-shadow: inset 0 0 0 12px rgb(var(--furr-ring) / 0); }

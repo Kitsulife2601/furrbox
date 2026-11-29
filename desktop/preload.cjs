@@ -77,6 +77,7 @@ contextBridge.exposeInMainWorld("furrbox", {
     delete: (id) => ipcRenderer.invoke("furrbox:clips-delete", id),
     read: (id) => ipcRenderer.invoke("furrbox:clips-read", id),
     openFolder: () => ipcRenderer.invoke("furrbox:clips-open-folder"),
+    exportReport: (input) => ipcRenderer.invoke("furrbox:clips-export-report", input),
     onSaved: (callback) => {
       const listener = (_event, info) => callback(info);
       ipcRenderer.on("furrbox:clips-saved", listener);

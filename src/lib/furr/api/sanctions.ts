@@ -5,7 +5,8 @@ import { appendAudit, appendAuditLater } from "../audit";
 import { publishAlertLater } from "../alerts";
 import { getSql, iso, newId, requirePermission } from "../core";
 
-export type SanctionType = "mute" | "timeout" | "ban" | "warn";
+// Altwerte mute|timeout|ban|warn bleiben gültig; neu: chat_mute|voice_mute|kick|group_ban (Standing, 0025).
+export type SanctionType = "mute" | "timeout" | "ban" | "warn" | "chat_mute" | "voice_mute" | "kick" | "group_ban";
 export type SanctionPlatform = "discord" | "vrchat";
 
 export type SanctionDto = {
@@ -22,7 +23,7 @@ export type SanctionDto = {
   active: boolean;
 };
 
-const TYPES = new Set(["mute", "timeout", "ban", "warn"]);
+const TYPES = new Set(["mute", "timeout", "ban", "warn", "chat_mute", "voice_mute", "kick", "group_ban"]);
 const PLATFORMS = new Set(["discord", "vrchat"]);
 
 function toDto(r: {
@@ -140,7 +141,7 @@ export const upsertSanction = createServerFn({ method: "POST" })
     });
     publishAlertLater({
       kind: "sanction.change",
-      severity: data.type === "ban" ? "critical" : "warn",
+      severity: data.type === "ban" || data.type === "group_ban" ? "critical" : "warn",
       title: `Sanktion: ${data.type}`,
       body: `${data.targetName || data.targetId} – ${data.reason}`,
       dedupKey: `sanction:${data.platform}:${data.targetId}:${data.type}`,
@@ -206,6 +207,7 @@ export async function loadActiveSanctions() {
   }>`
     select id, platform, target_id, target_name, type, reason, case_id, expires_at, created_by, created_at, active
     from mod_sanction where active
+      and coalesce(type, '') <> 'kick' -- Kick ist einmalig (Standing-Verlauf), nicht reconcilen
     order by created_at`;
   return rows.map(toDto);
 }

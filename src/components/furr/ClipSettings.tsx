@@ -1,5 +1,6 @@
 ﻿// German UI for FurrBox Desktop Clips (ring buffer / on-demand evidence capture).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { create } from "zustand";
 import { Copy, Film, FolderOpen, Trash2, Video } from "lucide-react";
 import {
   attachClipToCase,
@@ -9,9 +10,11 @@ import {
   clipsMarkIn,
   clipsMarkOut,
   clipsOpenFolder,
+  clipsExportReport,
   clipsSetConfig,
   clipsStatus,
   hasDesktopClips,
+  listAttachableCases,
   onClipSaved,
   requestClip,
   type ClipInfo,
@@ -23,7 +26,8 @@ import { formatSize } from "@/lib/furr/paths";
 import { errorMessage } from "@/lib/furr/client";
 import { useDesktop } from "@/store/desktop";
 import { useNotifications } from "@/store/notifications";
-import { Btn, ErrorText, Field } from "./ui";
+import type { EvidenceCase } from "@/lib/furr/types";
+import { Btn, ErrorText, Field, TextInput } from "./ui";
 
 const QUALITY_LABEL: Record<ClipsConfig["quality"], string> = {
   low: "Niedrig (sparsam)",
@@ -38,6 +42,8 @@ export function ClipSettings() {
   const [clips, setClips] = useState<ClipInfo[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [reportBusyId, setReportBusyId] = useState<string | null>(null);
+  const [reportHint, setReportHint] = useState("");
   const openApp = useDesktop((s) => s.openApp);
 
   const refresh = useCallback(async () => {
@@ -135,26 +141,35 @@ export function ClipSettings() {
     }
   }
 
-  async function attach(clip: ClipInfo) {
-    setBusy(true);
+
+  async function makeReport(clip: ClipInfo) {
+    setReportBusyId(clip.id);
+    setReportHint("Meldepaket wird erstellt…");
+    setError("");
     try {
-      const res = await attachClipToCase(clip.id, "new", {
-        targetDisplayName: clip.meta?.target ?? null,
-        notes:
-          clip.reason === "votekick" && clip.meta?.target
-            ? `Automatischer Clip bei Votekick gegen ${clip.meta.target}${clip.meta.initiator ? ` (von ${clip.meta.initiator})` : ""}.`
-            : `Desktop-Clip: ${clip.name}`,
-      });
+      const res = await clipsExportReport(clip.id, { maxMb: config?.reportMaxMb });
+      if (!res.ok) throw new Error(res.error);
+      const hints = res.value.hints?.filter(Boolean) ?? [];
+      setReportHint(
+        hints.length
+          ? `${res.value.zipName} · ${hints.join(" · ")}`
+          : `${res.value.zipName} bereit (${res.value.exportName})`,
+      );
       useNotifications.getState().notify({
         version: "Clips",
-        title: "Als Beweis angelegt",
-        description: res.casePath,
+        title: "Meldepaket erstellt",
+        tone: "success",
+        description: `${res.value.zipName} – ${res.value.hint}`,
+        actionLabel: "Ordner öffnen",
+        onClick: () => {
+          void clipsOpenFolder();
+        },
       });
-      await refresh();
     } catch (e) {
       setError(errorMessage(e));
+      setReportHint("");
     } finally {
-      setBusy(false);
+      setReportBusyId(null);
     }
   }
 
@@ -183,6 +198,7 @@ export function ClipSettings() {
 
   return (
     <div className="grid gap-4">
+      {!listenerMounted && <ClipCasePicker onDone={() => void refresh()} />}
       <ErrorText>{error}</ErrorText>
       <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
         <span>
@@ -342,6 +358,28 @@ export function ClipSettings() {
         </Field>
       </div>
 
+
+      <Field
+        label={`Meldepaket-Video max.: ${config?.reportMaxMb ?? 50} MB`}
+        hint="Zielgröße für das Ticket-Video. help.vrchat.com nennt kein Limit; Zendesk (Help-Desk-Plattform) erlaubt üblich 50 MB/Datei. feedback.vrchat.com-Bugreports: ca. 8 MB."
+      >
+        <input
+          type="range"
+          min={8}
+          max={100}
+          step={1}
+          disabled={busy || !config}
+          value={config?.reportMaxMb ?? 50}
+          onChange={(e) => void patch({ reportMaxMb: Number(e.target.value) })}
+          className="w-full"
+        />
+      </Field>
+
+      <p className="rounded-md border border-border/70 bg-bg/40 px-2 py-1.5 text-[12px] text-muted">
+        <b className="text-fg">Zuerst In-App melden, dann Ticket mit Beweis einreichen.</b> „Meldepaket erstellen“ legt ein ZIP
+        unter clips/meldepakete/ ab (Video, Keyframes, Meldung, Ticket-Vorlage, Sidecar) – nur nach Klick, offline.
+      </p>
+
       <p className="text-[12px] text-muted">
         Hotkeys: <kbd className="rounded bg-fg/10 px-1.5 py-0.5 text-[11px]">Strg+Umschalt+C</kbd> speichern ·{" "}
         <kbd className="rounded bg-fg/10 px-1.5 py-0.5 text-[11px]">Strg+Umschalt+M</kbd> Mark In/Out. Im Leerlauf ohne
@@ -359,6 +397,15 @@ export function ClipSettings() {
           Aktualisieren
         </Btn>
       </div>
+
+      {reportHint && (
+        <p className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+          <span>{reportHint}</span>
+          <Btn variant="ghost" className="h-7 px-2" onClick={() => void clipsOpenFolder()}>
+            <FolderOpen className="size-3.5" /> Ordner öffnen
+          </Btn>
+        </p>
+      )}
 
       <div>
         <h4 className="mb-2 flex items-center gap-2 text-[13px] font-semibold">
@@ -388,8 +435,17 @@ export function ClipSettings() {
                       </div>
                     )}
                   </div>
-                  <Btn variant="ghost" className="h-7 px-2" disabled={busy} onClick={() => void attach(c)}>
-                    Als Beweis
+                  <Btn
+                    variant="ghost"
+                    className="h-7 px-2"
+                    disabled={busy || reportBusyId === c.id}
+                    onClick={() => void makeReport(c)}
+                    title="Meldepaket (ZIP) für VRChat-Ticket"
+                  >
+                    {reportBusyId === c.id ? "…" : "Meldepaket erstellen"}
+                  </Btn>
+                  <Btn variant="ghost" className="h-7 px-2" disabled={busy} onClick={() => openCasePicker(c)}>
+                    An Fallakte hängen
                   </Btn>
                   <Btn variant="ghost" className="h-7 px-2" disabled={busy} onClick={() => prepareDraft(c)}>
                     Evidence
@@ -408,7 +464,12 @@ export function ClipSettings() {
 }
 
 export function ClipSavedListener() {
-  const openApp = useDesktop((s) => s.openApp);
+  useEffect(() => {
+    listenerMounted = true;
+    return () => {
+      listenerMounted = false;
+    };
+  }, []);
   useEffect(() => {
     if (!hasDesktopClips()) return;
     return onClipSaved((info) => {
@@ -417,25 +478,14 @@ export function ClipSavedListener() {
         version: "Clips",
         title: "Beweis bereit",
         description: info.meta?.target
-          ? `${info.name} · Ziel: ${info.meta.target} – Klick: als Beweis anlegen`
-          : `${info.name} – Klick: als Beweis anlegen (kein Auto-Upload)`,
-        onClick: () => {
-          setClipEvidenceDraft({
-            clipId: info.id,
-            clipName: info.name,
-            targetDisplayName: info.meta?.target ?? null,
-            reason: info.reason,
-            notes:
-              info.reason === "votekick" && info.meta?.target
-                ? `Automatischer Clip bei Votekick gegen ${info.meta.target}${info.meta.initiator ? ` (von ${info.meta.initiator})` : ""}.${info.sha256 ? `\nSHA-256: ${info.sha256}` : ""}`
-                : `Desktop-Clip: ${info.name}${info.sha256 ? `\nSHA-256: ${info.sha256}` : ""}`,
-          });
-          openApp("evidence");
-        },
+          ? `${info.name} · Ziel: ${info.meta.target} – Klick: an Fallakte hängen`
+          : `${info.name} – Klick: an Fallakte hängen (kein Auto-Upload)`,
+        actionLabel: "An Fallakte hängen",
+        onClick: () => openCasePicker(info),
       });
     });
-  }, [openApp]);
-  return null;
+  }, []);
+  return <ClipCasePicker />;
 }
 
 export function ClipCaptureButton({ className }: { className?: string }) {
@@ -468,5 +518,135 @@ export function ClipCaptureButton({ className }: { className?: string }) {
     >
       <Video className="size-3.5" /> Clip
     </Btn>
+  );
+}
+
+// ---- „An Fallakte hängen“: shared picker (clip list + toast „Beweis bereit“) ----
+
+let listenerMounted = false;
+
+const usePicker = create<{ clip: ClipInfo | null; open: (clip: ClipInfo) => void; close: () => void }>((set) => ({
+  clip: null,
+  open: (clip) => set({ clip }),
+  close: () => set({ clip: null }),
+}));
+
+export function openCasePicker(clip: ClipInfo) {
+  usePicker.getState().open(clip);
+}
+
+const STATUS_LABEL: Record<string, string> = { open: "Offen", working: "In Arbeit", waiting: "Wartet" };
+
+function clipNotes(clip: ClipInfo) {
+  return clip.reason === "votekick" && clip.meta?.target
+    ? `Automatischer Clip bei Votekick gegen ${clip.meta.target}${clip.meta.initiator ? ` (von ${clip.meta.initiator})` : ""}.`
+    : `Desktop-Clip: ${clip.name}`;
+}
+
+function ClipCasePicker({ onDone }: { onDone?: () => void }) {
+  const clip = usePicker((s) => s.clip);
+  const close = usePicker((s) => s.close);
+  const [cases, setCases] = useState<EvidenceCase[] | null>(null);
+  const [query, setQuery] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState("");
+
+  useEffect(() => {
+    if (!clip) return;
+    setCases(null);
+    setError("");
+    setProgress("");
+    setQuery(clip.meta?.target ?? "");
+    listAttachableCases()
+      .then(setCases)
+      .catch((e) => {
+        setCases([]);
+        setError(errorMessage(e));
+      });
+  }, [clip]);
+
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = cases ?? [];
+    if (!q) return list;
+    return list.filter((c) =>
+      [c.targetName, c.caseId, c.category, c.description, c.targetId].some((v) => v && v.toLowerCase().includes(q)),
+    );
+  }, [cases, query]);
+
+  if (!clip) return null;
+
+  async function attachTo(target: EvidenceCase | "new") {
+    if (!clip) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await attachClipToCase(clip.id, target === "new" ? "new" : target.path, {
+        targetDisplayName: target === "new" ? (clip.meta?.target ?? null) : target.targetName,
+        notes: clipNotes(clip),
+        onProgress: (sent, total) => setProgress(`Hochladen zum Bot-PC: ${Math.round((sent / Math.max(1, total)) * 100)} %`),
+      });
+      useNotifications.getState().notify({
+        version: "Clips",
+        title: target === "new" ? "Neue Fallakte angelegt" : "An Fallakte gehängt",
+        tone: "success",
+        description: `${clip.name} → ${res.casePath}`,
+      });
+      close();
+      onDone?.();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+      setProgress("");
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-bg/50 p-4" onMouseDown={() => !busy && close()}>
+      <div
+        className="flex max-h-[80vh] w-full max-w-lg flex-col gap-3 rounded-lg border border-border bg-surface p-4 shadow-xl"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div>
+          <p className="text-[13px] font-medium">An Fallakte hängen</p>
+          <p className="truncate text-[11px] text-muted">
+            {clip.name} · {formatSize(clip.size)}
+          </p>
+        </div>
+        <TextInput placeholder="Suchen (Person, Fall, Kategorie)…" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <ErrorText>{error}</ErrorText>
+        <ul className="grid min-h-0 flex-1 gap-1 overflow-auto">
+          {cases === null && <li className="text-[12px] text-muted">Fallakten werden geladen…</li>}
+          {cases !== null && !shown.length && <li className="text-[12px] text-muted">Keine passende offene Fallakte.</li>}
+          {shown.map((c) => (
+            <li key={c.path}>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void attachTo(c)}
+                className="w-full rounded-md border border-border/70 bg-bg/40 px-2 py-1.5 text-left text-[12px] hover:border-accent disabled:opacity-50"
+              >
+                <div className="truncate font-medium text-fg">{c.targetName || c.caseId}</div>
+                <div className="text-muted">
+                  {c.platform} · {c.category || "Ohne Kategorie"} · {STATUS_LABEL[c.status] ?? c.status} ·{" "}
+                  {c.createdAt ? new Date(c.createdAt).toLocaleDateString("de-DE") : "–"} · {c.fileCount} Dateien
+                </div>
+              </button>
+            </li>
+          ))}
+        </ul>
+        {progress && <p className="text-[11px] text-muted">{progress}</p>}
+        <div className="flex justify-between gap-2">
+          <Btn disabled={busy} onClick={() => void attachTo("new")}>
+            Neue Fallakte
+          </Btn>
+          <Btn disabled={busy} onClick={close}>
+            Abbrechen
+          </Btn>
+        </div>
+      </div>
+    </div>
   );
 }

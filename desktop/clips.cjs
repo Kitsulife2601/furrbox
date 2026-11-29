@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
+const { exportMeldePaket, DEFAULT_REPORT_MAX_MB } = require("./clips-report.cjs");
 
 const DEFAULTS = {
   enabled: true,
@@ -18,6 +19,7 @@ const DEFAULTS = {
   maxTotalMb: 800,
   keepOnFailedVote: true,
   voteTimeoutSeconds: 90,
+  reportMaxMb: DEFAULT_REPORT_MAX_MB,
 };
 
 const QUALITY = {
@@ -85,6 +87,7 @@ function createClips({
       maxTotalMb: clamp(raw.maxTotalMb, 50, 5000, DEFAULTS.maxTotalMb),
       keepOnFailedVote: raw.keepOnFailedVote !== false,
       voteTimeoutSeconds: clamp(raw.voteTimeoutSeconds, 15, 300, DEFAULTS.voteTimeoutSeconds),
+      reportMaxMb: clamp(raw.reportMaxMb, 8, 200, DEFAULTS.reportMaxMb),
     };
   }
 
@@ -102,6 +105,7 @@ function createClips({
     next.maxTotalMb = clamp(next.maxTotalMb, 50, 5000, DEFAULTS.maxTotalMb);
     next.keepOnFailedVote = Boolean(next.keepOnFailedVote);
     next.voteTimeoutSeconds = clamp(next.voteTimeoutSeconds, 15, 300, DEFAULTS.voteTimeoutSeconds);
+    next.reportMaxMb = clamp(next.reportMaxMb, 8, 200, DEFAULTS.reportMaxMb);
     current.clips = next;
     writeConfig(current);
     syncActivity();
@@ -279,8 +283,18 @@ function createClips({
 
   function ffmpegPath() {
     return new Promise((resolve) => {
+      const known = process.platform === "win32"
+        ? []
+        : ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"];
+      for (const cand of known) {
+        try {
+          if (fs.existsSync(cand)) return resolve(cand);
+        } catch {}
+      }
       try {
-        const where = spawn("where.exe", ["ffmpeg"], { windowsHide: true });
+        const cmd = process.platform === "win32" ? "where.exe" : "sh";
+        const args = process.platform === "win32" ? ["ffmpeg"] : ["-c", "command -v ffmpeg || which ffmpeg"];
+        const where = spawn(cmd, args, { windowsHide: true });
         let out = "";
         where.stdout.on("data", (d) => (out += d));
         where.on("close", (code) => {
@@ -776,6 +790,16 @@ function createClips({
   pollTimer = setInterval(() => syncActivity(), 4000);
   if (pollTimer.unref) pollTimer.unref();
 
+  async function exportReport(clipId, opts) {
+    const maxMb = opts && opts.maxMb != null ? opts.maxMb : cfg().reportMaxMb;
+    return exportMeldePaket({
+      clipId,
+      clipsDir,
+      readIncident,
+      maxMb,
+    });
+  }
+
   return {
     DEFAULTS,
     clipsDir,
@@ -795,6 +819,7 @@ function createClips({
     deleteClip,
     readClip,
     openFolder,
+    exportReport,
     attachIpc,
     syncActivity,
     stop() {

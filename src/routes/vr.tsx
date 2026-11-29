@@ -41,6 +41,8 @@ import {
   useWatchlistJoinToasts,
   CHATBOX_RATE_MS,
 } from "@/components/furr/VrOverlayExtras";
+import { TempbanKickHintCard } from "@/components/furr/VrTempbanKickHint";
+import { collapsedKickNotice, useTempbanKickHints } from "@/lib/furr/vr-tempban-kick";
 import {
   OverlayKeyboard,
   VrSoftToasts,
@@ -244,10 +246,19 @@ function VrPanel() {
   useWatchlistJoinToasts({ events: s?.events, watchlist, mute: muteAlerts, boost: boostFrames });
   useVoteResultToasts({ votes: s?.votes, mute: muteAlerts, boost: boostFrames });
   useVrSoftEventHooks({ enabled: Boolean(me.data), mute: muteAlerts, boost: boostFrames, collapsed });
+  const kickHints = useTempbanKickHints({
+    enabled: Boolean(me.data) && onDuty,
+    mute: muteAlerts,
+    collapsed,
+    boost: boostFrames,
+  });
+  const kickNotice = kickHints.cards[0] ? collapsedKickNotice(kickHints.cards[0]) : null;
 
-  // What to announce while the panel is closed
+  // What to announce while the panel is closed (Votekick vor Temp-Bann-Hinweis vor Chat/Instanz)
   const notice = widgets.votekick && vote
     ? { id: vote.id, tone: "red" as const, title: `Votekick gegen ${vote.target}`, text: vote.initiator ? `gestartet von ${vote.initiator}` : "Starter unbekannt" }
+    : kickNotice
+      ? kickNotice
     : chatAlert
       ? { id: chatAlert.id, tone: "blue" as const, title: `Nachricht von ${chatAlert.senderName}`, text: chatAlert.content }
       : widgets.instanceAlert && fresh
@@ -319,7 +330,7 @@ function VrPanel() {
     void panelBridge()?.setMode?.(mode);
   }, [mode]);
 
-  const tone = notice ? { red: "border-red-400 bg-red-950/95", blue: "border-accent bg-[#0b1a26]/95", green: "border-emerald-400 bg-emerald-950/95" }[notice.tone] : "";
+  const tone = notice ? { red: "border-red-400 bg-red-950/95", blue: "border-accent bg-[#0b1a26]/95", green: "border-emerald-400 bg-emerald-950/95", amber: "border-amber-400 bg-amber-950/95" }[notice.tone] : "";
   const bottomInfos = (Object.keys(info) as VrInfoId[]).filter((id) => id !== "time" && id !== "music" && infos[id] === "bottom" && info[id]);
   const topInfos = (Object.keys(info) as VrInfoId[]).filter((id) => id !== "time" && id !== "music" && infos[id] === "top" && info[id]);
 
@@ -353,6 +364,15 @@ function VrPanel() {
               {lastVote.result === "kicked" ? " · gekickt" : lastVote.result === "failed" ? " · abgelehnt" : ""}
             </p>
           )}
+          {onDuty && kickHints.cards.map((h) => (
+            <TempbanKickHintCard
+              key={h.tempbanId}
+              hint={h}
+              onAck={kickHints.ack}
+              busy={kickHints.busyId === h.tempbanId}
+              error={kickHints.busyId === h.tempbanId ? kickHints.ackError : null}
+            />
+          ))}
           {onDuty && (
             <HintPreview
               newest={newest}
@@ -547,6 +567,8 @@ function VrPanel() {
               <AlertTriangle className="furr-vr-pop size-9 shrink-0 text-red-300" />
             ) : notice.tone === "blue" ? (
               <MessageSquare className="furr-vr-pop size-9 shrink-0 text-accent" />
+            ) : notice.tone === "amber" ? (
+              <AlertTriangle className="furr-vr-pop size-9 shrink-0 text-amber-300" />
             ) : (
               <DoorOpen className="furr-vr-pop size-9 shrink-0 text-emerald-300" />
             )}
@@ -556,10 +578,10 @@ function VrPanel() {
             </button>
             <button
               type="button"
-              onClick={() => (notice.tone === "red" ? voteDone() : dismiss(notice.id))}
+              onClick={() => (notice.tone === "red" ? voteDone() : notice.tone === "amber" ? void kickHints.ack(notice.id) : dismiss(notice.id))}
               className="flex shrink-0 items-center gap-1.5 rounded-xl bg-white/15 px-3 py-2.5 text-[14px] font-semibold transition duration-150 hover:bg-emerald-500/60 active:scale-95"
             >
-              <Check className="size-5" /> Erledigt
+              <Check className="size-5" /> {notice.tone === "amber" ? "Gekickt" : "Erledigt"}
             </button>
           </div>
         ) : (

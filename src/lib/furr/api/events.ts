@@ -21,8 +21,8 @@ const feedCache = new TtlCache<FeedEventDto[]>(4_000, 8);
 
 function mapAlertKind(kind: string): FeedEventType {
   if (kind.startsWith("duty.") || kind === "chatbox.hint") return "system";
-  if (kind.startsWith("vote.") || kind === "watchlist.join") return "vr";
-  if (kind === "whitelist.deny" || kind.startsWith("ban.") || kind === "sanction.change" || kind === "anti_troll") return "bot";
+  if (kind.startsWith("vote.") || kind === "watchlist.join" || kind === "tempban.kick_hint") return "vr";
+  if (kind === "whitelist.deny" || kind.startsWith("ban.") || kind === "tempban.unban_failed" || kind === "sanction.change" || kind === "anti_troll") return "bot";
   if (kind === "changelog") return "changelog";
   return "alert";
 }

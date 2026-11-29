@@ -116,3 +116,36 @@ Der Discord-Bot spricht nur mit dem **Server-Bridge** (`/api/bridge/*`, Token), 
 - Evidence/VR-Buttons + Draft „Als Beweis anlegen“
 - Doku Bot-Hook über bestehende Bridge (kein neuer Port)
 - media.cjs unangetastet; kein Git-Push/Commit
+
+## 2026-11-02 – Direkt an bestehende Fallakte hängen
+
+- `attachClipToCase(clipId, casePath | "new", opts)` nutzt für bestehende Fälle jetzt `attachEvidenceFiles` (Sidecar-JSON ≤ 1 MB inline, `.webm` ≤ 1 MB inline, sonst `bigFiles` + Chunks an den Bot-PC über `uploadToBot`).
+- Alter Umweg (neuer verknüpfter Fall für große Clips) entfernt; `"new"` nutzt weiter `saveEvidenceCase`.
+- Danach `furrbox:clips-attach-to-case` (phase `complete`) → Sidecar bekommt `caseId`, `casePath`, `auditId`.
+- Einstellungen → Clips: Button „An Fallakte hängen“ öffnet Auswahl (Suche, offene/in Arbeit/wartende Fälle aus `listEvidenceCases`, „Neue Fallakte“). Toast „Beweis bereit“ öffnet dieselbe Auswahl.
+- Kein Auto-Upload: nur nach Klick. Desktop-`.cjs` unverändert.
+- Backup: `/workspace/FurrBox_Verbesserung/backup_clips/2026-11-02/`
+- Prüfung: `tsc --noEmit` OK, `node --check` clips.cjs/main.cjs OK.
+
+## 2026-11-09 – Meldepaket (VRChat-Ticket-Export)
+
+### Größenlimit
+- Konfigurierbar: `clips.reportMaxMb` (8–200, Standard **50 MB**).
+- **Quelle:** help.vrchat.com veröffentlicht kein Help-Desk-Anhangs-Limit (Artikel „Trust & Safety Reporting Changes“, Formular „Submit a request“ – geprüft 2026-11-09). Help Desk läuft auf Zendesk; Zendesk erlaubt standardmäßig **50 MB pro Datei** ([Zendesk: Allowing attachments in tickets](https://support.zendesk.com/hc/en-us/articles/4408832757146-Allowing-attachments-in-tickets)). feedback.vrchat.com-Bugreports nennen ~8 MB – anderes Produkt.
+- Ohne bestätigtes VRChat-eigenes Limit bleibt der konservative Default 50 MB.
+
+### Technik
+- Neu: `desktop/clips-report.cjs` (ffmpeg nur bei Klick, Timeouts, Remux/`-c copy` unter Limit, sonst libx264 ultrafast; Keyframes JPG; `Meldung.txt` + `Ticket-Vorlage.txt` DE/EN; Sidecar-JSON; ZIP ohne Extra-Dep via zlib).
+- IPC `furrbox:clips-export-report` + preload `clips.exportReport` + Client `clipsExportReport`.
+- UI: Button „Meldepaket erstellen“, Hinweis „Zuerst In-App melden…“, Slider Meldepaket-Video max., Status + „Ordner öffnen“.
+- Ausgabe: `clips/meldepakete/<clipId>-<timestamp>.zip`.
+- `desktop/package.json` `build.files` um `clips-report.cjs` ergänzt (keine neue npm-Dep).
+- Backup: `/workspace/FurrBox_Verbesserung/backup_clips/2026-11-09/`
+
+### Messung (Box, synthetischer 60-s-WebM)
+- Unter Limit (Remux + 3 Keyframes): **~820 ms**
+- Über Limit (Neukodierung auf ≤8 MB + Keyframes): **~3062 ms**
+- Ziel „60 s Clip &lt; 10 s“ erfüllt.
+
+### Prüfung
+- `tsc --noEmit`, `node --check` clips-report/clips/main/preload, ZIP-Inhalt (Video, Meldung, Ticket-Vorlage, Sidecar, Keyframes) OK.

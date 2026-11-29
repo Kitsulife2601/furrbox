@@ -26,12 +26,17 @@ export const listAuditLog = createServerFn({ method: "GET" })
       source?: string | null;
       action?: string | null;
       after?: string | null;
+      /** Additiv (Standing): z.B. "sanction." für alle Mod-Aktionen. */
+      actionPrefix?: string | null;
+      targetId?: string | null;
     } | null) => ({
       limit: Math.min(500, Math.max(1, Number(input?.limit) || 100)),
       caseId: input?.caseId ? String(input.caseId).trim().slice(0, 80) : null,
       source: input?.source ? String(input.source).trim().slice(0, 40) : null,
       action: input?.action ? String(input.action).trim().slice(0, 80) : null,
       after: input?.after ? String(input.after) : null,
+      actionPrefix: input?.actionPrefix ? String(input.actionPrefix).trim().replace(/[%_\\]/g, "").slice(0, 40) : null,
+      targetId: input?.targetId ? String(input.targetId).trim().slice(0, 80) : null,
     }),
   )
   .middleware([accessMiddleware])
@@ -57,9 +62,11 @@ export const listAuditLog = createServerFn({ method: "GET" })
          and ($2::text is null or source = $2)
          and ($3::text is null or action = $3)
          and ($4::timestamptz is null or at < $4::timestamptz)
+         and ($6::text is null or action like $6 || '%')
+         and ($7::text is null or target_id = $7)
        order by at desc
        limit $5`,
-      [data.caseId, data.source, data.action, data.after, data.limit],
+      [data.caseId, data.source, data.action, data.after, data.limit, data.actionPrefix, data.targetId],
     );
     return rows.map((r) => {
       let meta: Record<string, string | number | boolean | null> | null = null;

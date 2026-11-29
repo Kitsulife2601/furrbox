@@ -394,6 +394,9 @@ async function poll() {
         : Date.now() - lastWorkAt < ACTIVE_HOT_WINDOW_MS
           ? ACTIVE_POLL_MS
           : ACTIVE_QUIET_POLL_MS;
+    // Temp-Bann läuft ab: pünktlich wiederkommen, auch im 10-min-Idle (Unban ±1 min).
+    const tempbanDue = Date.parse(queue.tempbanNextDueAt ?? "");
+    if (Number.isFinite(tempbanDue)) delay = Math.min(delay, Math.max(2_000, tempbanDue - Date.now() + 1_000));
   } catch (err) {
     delay = errorDelay;
     errorDelay = Math.min(errorDelay * 2, ERROR_POLL_MAX_MS);

@@ -28,10 +28,21 @@ const AUDIT_MS = 10_000;
 const IDLE_AUDIT_MS = 5 * 60_000;
 
 class VrcError extends Error {
-  constructor(message, status) {
+  constructor(message, status, retryAfterSec = null) {
     super(message);
     this.status = status;
+    // Retry-After (Sekunden) bei 429/503 – FurrBox plant den nächsten Versuch danach (Temp-Banns).
+    this.retryAfterSec = retryAfterSec;
   }
+}
+
+function retryAfterOf(res) {
+  const raw = res.headers.get("retry-after");
+  if (!raw) return null;
+  const sec = Number(raw);
+  if (Number.isFinite(sec)) return Math.max(0, Math.round(sec));
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, Math.round((at - Date.now()) / 1000)) : null;
 }
 
 let session = loadSession(); // { auth, twoFactor, groupId, accountId, accountName }
@@ -112,7 +123,7 @@ async function call(path, { method = "GET", body, auth, twoFactor, basic } = {})
   }
   if (!res.ok) {
     const msg = json?.error?.message?.replace(/^"|"$/g, "") || `VRChat antwortet mit Fehler ${res.status}.`;
-    throw new VrcError(msg, res.status);
+    throw new VrcError(msg, res.status, retryAfterOf(res));
   }
   return { res, json };
 }
@@ -415,9 +426,11 @@ const JOBS = {
       throw err;
     }
   },
-  async moderate({ action, userId }) {
-    if (!session.groupId) throw new Error("Es ist keine VRChat-Gruppe verbunden.");
-    const g = encodeURIComponent(session.groupId);
+  async moderate({ action, userId, groupId }) {
+    // Temp-Banns schicken die Gruppe mit, in der gebannt wurde (Unban landet auch nach Gruppenwechsel richtig).
+    const gid = typeof groupId === "string" && /^grp_[0-9a-f-]{36}$/i.test(groupId) ? groupId : session.groupId;
+    if (!gid) throw new Error("Es ist keine VRChat-Gruppe verbunden.");
+    const g = encodeURIComponent(gid);
     const u = encodeURIComponent(userId);
     if (action === "ban") await authed(`/groups/${g}/bans`, { method: "POST", body: { userId } });
     else if (action === "unban") await authed(`/groups/${g}/bans/${u}`, { method: "DELETE" });
@@ -440,6 +453,11 @@ export async function handleVrchatJobs(jobs) {
       report = { jobId: job.jobId, ok: true, result: await handler(job.payload ?? {}) };
     } catch (err) {
       report = { jobId: job.jobId, ok: false, error: err instanceof Error ? err.message : String(err) };
+      // HTTP-Status + Retry-After für FurrBox (Backoff, 429 respektieren, 404 = schon entbannt).
+      if (err instanceof VrcError) {
+        if (err.status) report.status = err.status;
+        if (err.retryAfterSec != null) report.retryAfterSec = err.retryAfterSec;
+      }
       log(`VRChat-Auftrag ${job.kind} fehlgeschlagen:`, report.error);
     }
     await bridge("vrchat-result", report).catch((err) => log("VRChat-Ergebnis nicht gesendet:", err.message));
